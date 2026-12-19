@@ -241,3 +241,71 @@ async def test_new_command_cancels_sequence(
     await _advance(hass, 4.2)
     assert all(_state(hass, f"input_boolean.{x}") == STATE_OFF for x in "abc")
     assert hass.states.get("switch.test_link").state == STATE_OFF
+
+
+async def test_echo_recheck_cancelled_by_new_sequence(
+    hass: HomeAssistant, booleans, make_entry
+) -> None:
+    """A stale echo re-check must not reverse a newer, opposite-order sequence.
+
+    With reverse_off the "off" sequence runs c→b→a and the "on" one a→b→c, so
+    C is the last member of the new "on" sequence when its old re-check fires.
+    """
+    await make_entry(members=ABC, step_delay_ms=2000, reverse_off=True)
+    await _call(hass, "switch", "turn_on", "switch.test_link")
+    await _advance(hass, 2.1)
+    await _advance(hass, 4.2)
+    assert all(_state(hass, f"input_boolean.{x}") == STATE_ON for x in "abc")
+
+    # C bounces off inside its echo window: a re-check gets deferred.
+    hass.states.async_set("input_boolean.c", STATE_OFF)
+    await hass.async_block_till_done()
+
+    # The user changes their mind twice before the re-check fires.
+    await _call(hass, "switch", "turn_off", "switch.test_link")
+    await _call(hass, "switch", "turn_on", "switch.test_link")
+    assert _state(hass, "input_boolean.c") == STATE_OFF  # waiting its turn
+
+    await _advance(hass, 2.1)
+    await _advance(hass, 4.2)
+    await _advance(hass, 6.3)
+    assert all(_state(hass, f"input_boolean.{x}") == STATE_ON for x in "abc")
+    assert hass.states.get("switch.test_link").state == STATE_ON
+
+
+async def test_member_returned_keeps_sequence(
+    hass: HomeAssistant, booleans, make_entry
+) -> None:
+    """A member back from unavailable is re-aligned alone, immediately."""
+    await make_entry(members=ABC, step_delay_ms=2000)
+    await _call(hass, "switch", "turn_on", "switch.test_link")
+    assert _state(hass, "input_boolean.a") == STATE_ON
+
+    hass.states.async_set("input_boolean.a", STATE_UNAVAILABLE)
+    await hass.async_block_till_done()
+    hass.states.async_set("input_boolean.a", STATE_OFF)
+    await hass.async_block_till_done()
+
+    assert _state(hass, "input_boolean.a") == STATE_ON  # no step delay
+    assert _state(hass, "input_boolean.b") == STATE_OFF  # sequence not restarted
+    assert hass.states.get("sensor.test_link_last_source").state == "switch.test_link"
+    await _advance(hass, 2.1)
+    assert _state(hass, "input_boolean.b") == STATE_ON
+    await _advance(hass, 4.2)
+    assert _state(hass, "input_boolean.c") == STATE_ON
+
+
+async def test_group_unavailable_when_all_members_unavailable(
+    hass: HomeAssistant, booleans, make_entry
+) -> None:
+    await make_entry()
+    assert hass.states.get("switch.test_link").state == STATE_OFF
+    hass.states.async_set("input_boolean.a", STATE_UNAVAILABLE)
+    await hass.async_block_till_done()
+    assert hass.states.get("switch.test_link").state == STATE_OFF
+    hass.states.async_set("input_boolean.b", STATE_UNAVAILABLE)
+    await hass.async_block_till_done()
+    assert hass.states.get("switch.test_link").state == STATE_UNAVAILABLE
+    hass.states.async_set("input_boolean.b", STATE_OFF)
+    await hass.async_block_till_done()
+    assert hass.states.get("switch.test_link").state == STATE_OFF

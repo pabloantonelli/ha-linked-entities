@@ -129,9 +129,7 @@ class LinkGroup:
         """Stop all listeners and timers."""
         self._cancel_pending()
         self._cancel_sequence()
-        for cancel in self._echo_rechecks.values():
-            cancel()
-        self._echo_rechecks.clear()
+        self._cancel_echo_rechecks()
         while self._unsubs:
             unsub = self._unsubs.pop()
             try:
@@ -169,6 +167,7 @@ class LinkGroup:
         else:
             self._cancel_pending()
             self._cancel_sequence()
+            self._cancel_echo_rechecks()
         self._notify()
 
     @callback
@@ -180,6 +179,13 @@ class LinkGroup:
     # ------------------------------------------------------------------ #
     # State computation
     # ------------------------------------------------------------------ #
+    @property
+    def has_available_member(self) -> bool:
+        """Return True if at least one member reports on/off."""
+        return any(
+            _on_off(self.hass.states.get(eid)) is not None for eid in self.members
+        )
+
     def _computed_state(self) -> bool | None:
         """Derive the group state from the members' current states."""
         if self.primary and (
@@ -291,8 +297,15 @@ class LinkGroup:
             # The primary owns the physical load: its state is the truth.
             self._schedule(entity_id)
             return
-        if value != self.is_on:
-            self._apply(self.is_on, entity_id)
+        if value == self.is_on or entity_id in self._queue:
+            # Already aligned, or the sequence in progress will reach it in
+            # its turn: commanding it now would break the order.
+            self._notify()
+            return
+        # Re-align only this member: keep the sequence in progress, the
+        # last source and the step delay untouched.
+        self._command(entity_id, self.is_on, self._queue_context or Context())
+        self._notify()
 
     @callback
     def _handle_trigger_event(self, event: Event[EventStateChangedData]) -> None:
@@ -354,6 +367,14 @@ class LinkGroup:
             self._cancel_debounce()
             self._cancel_debounce = None
         self._pending_source = None
+        self._cancel_echo_rechecks()
+
+    @callback
+    def _cancel_echo_rechecks(self) -> None:
+        """Drop deferred echo re-checks: a newer decision supersedes them."""
+        for cancel in self._echo_rechecks.values():
+            cancel()
+        self._echo_rechecks.clear()
 
     @callback
     def _refresh(self) -> None:
@@ -443,6 +464,7 @@ class LinkGroup:
         self._queue = []
         self._queue_target = None
         self._queue_context = None
+        self._cancel_echo_rechecks()
 
     @callback
     def _command(self, entity_id: str, target: bool, context: Context) -> None:

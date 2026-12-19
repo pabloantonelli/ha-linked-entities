@@ -35,8 +35,8 @@ class LinkGroupSwitch(LinkedEntity, SwitchEntity):
 
     @property
     def available(self) -> bool:
-        """Available once at least one member reports on/off."""
-        return self.group.is_on is not None
+        """Available while at least one member reports on/off."""
+        return self.group.is_on is not None and self.group.has_available_member
 
     @property
     def is_on(self) -> bool | None:
