@@ -64,10 +64,11 @@ Cada vínculo aparece como un dispositivo nuevo con:
 Sí. Si Home Assistant ve la tecla como algo que se prende y se apaga, la podés vincular. Podés mezclar marcas y tipos (Wi-Fi, Zigbee, etc.).
 
 **¿Qué pasa si una tecla se queda sin conexión?**
-Las demás siguen funcionando normalmente. Cuando la tecla vuelve, se pone sola en el estado correcto.
+Las demás siguen funcionando normalmente. Cuando la tecla vuelve, sigue a la principal. Sin principal, se apaga si el resto está apagado, pero nunca se prende sola.
 
 **¿Qué pasa si se corta la luz o reinicio Home Assistant?**
 Al volver, todas las teclas se acomodan según la tecla principal.
+Si no elegiste una principal y las teclas no coinciden, quedan como están hasta que alguien toque una: nada se prende solo.
 
 **¿Puedo hacer que se prendan una después de otra?**
 Sí. En los ajustes del vínculo poné un **retardo entre entidades** (por defecto es 0, todas a la vez).

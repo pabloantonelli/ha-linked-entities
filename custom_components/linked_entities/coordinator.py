@@ -40,6 +40,7 @@ from .const import (
     DEFAULT_DEBOUNCE_MS,
     DEFAULT_STEP_DELAY_MS,
     ECHO_WINDOW,
+    IN_FLIGHT_TTL,
     OWN_CONTEXT_TTL,
 )
 
@@ -86,6 +87,12 @@ class LinkGroup:
 
         self._own_contexts: dict[str, float] = {}
         self._expected: dict[str, tuple[bool, float]] = {}
+        # Commands sent whose result the member has not reported yet.
+        self._in_flight: dict[str, tuple[bool, float]] = {}
+        # True once the group state is trustworthy: every member agreed, or
+        # someone changed it. Until then it is only what members reported
+        # while loading, which may be stale.
+        self._confirmed = False
         self._pending_source: str | None = None
         self._cancel_debounce: CALLBACK_TYPE | None = None
         self._echo_rechecks: dict[str, CALLBACK_TYPE] = {}
@@ -115,12 +122,11 @@ class LinkGroup:
                 )
             )
         if self.hass.is_running:
-            self._async_initial_sync()
+            self._async_startup_sync()
         else:
             self._unsubs.append(
                 self.hass.bus.async_listen_once(
-                    EVENT_HOMEASSISTANT_STARTED,
-                    lambda _event: self._async_initial_sync(),
+                    EVENT_HOMEASSISTANT_STARTED, self._handle_started
                 )
             )
 
@@ -163,7 +169,7 @@ class LinkGroup:
         self.sync_enabled = enabled
         if enabled:
             # Re-align members that may have drifted while paused.
-            self._async_initial_sync()
+            self._async_resume_sync()
         else:
             self._cancel_pending()
             self._cancel_sequence()
@@ -186,11 +192,15 @@ class LinkGroup:
             _on_off(self.hass.states.get(eid)) is not None for eid in self.members
         )
 
+    def _primary_state(self) -> bool | None:
+        """Return the primary's state, None without a usable primary."""
+        if not self.primary:
+            return None
+        return _on_off(self.hass.states.get(self.primary))
+
     def _computed_state(self) -> bool | None:
         """Derive the group state from the members' current states."""
-        if self.primary and (
-            value := _on_off(self.hass.states.get(self.primary))
-        ) is not None:
+        if (value := self._primary_state()) is not None:
             return value
         values = [
             v
@@ -215,16 +225,28 @@ class LinkGroup:
     # Event handlers
     # ------------------------------------------------------------------ #
     @callback
-    def _async_initial_sync(self) -> None:
-        """Align every member to the primary (or 'on if any is on')."""
-        target = self._computed_state()
-        if target is None:
-            return
-        if not self.sync_enabled:
-            self.is_on = target
-            self._notify()
+    def _handle_started(self, _event: Event) -> None:
+        self._async_startup_sync()
+
+    @callback
+    def _async_startup_sync(self) -> None:
+        """Align to the primary; without one, only observe.
+
+        Members that disagree at startup do not tell which one is right: the
+        "on" may be stale. Commanding them here could turn a light on with
+        nobody asking for it, so they are left as they are until a real change.
+        """
+        target = self._primary_state()
+        if target is None or not self.sync_enabled:
+            self._refresh()
             return
         self._apply(target, self.primary or "startup")
+
+    @callback
+    def _async_resume_sync(self) -> None:
+        """Re-align after the user resumes sync (primary, or on if any is on)."""
+        if (target := self._computed_state()) is not None:
+            self._apply(target, self.primary or "startup")
 
     @callback
     def _handle_member_event(self, event: Event[EventStateChangedData]) -> None:
@@ -236,6 +258,10 @@ class LinkGroup:
             # Member went unavailable/unknown: never propagate that.
             self._refresh()
             return
+
+        in_flight = self._in_flight.get(entity_id)
+        if in_flight is not None and in_flight[0] == new_value:
+            del self._in_flight[entity_id]
 
         old_raw = old_state.state if old_state is not None else None
         if old_raw == new_state.state:
@@ -293,18 +319,32 @@ class LinkGroup:
     @callback
     def _handle_member_returned(self, entity_id: str, value: bool) -> None:
         """A member came back from unavailable/unknown."""
-        if entity_id == self.primary or self.is_on is None:
+        if entity_id == self.primary:
             # The primary owns the physical load: its state is the truth.
             self._schedule(entity_id)
             return
-        if value == self.is_on or entity_id in self._queue:
-            # Already aligned, or the sequence in progress will reach it in
-            # its turn: commanding it now would break the order.
+        if entity_id in self._queue:
+            # The sequence in progress will reach it in its turn: commanding
+            # it now would break the order.
             self._notify()
+            return
+        if self._queue:
+            # Someone just asked for this state: finish the job.
+            target = self._queue_target
+        elif self.primary:
+            target = self._primary_state()
+        elif self._confirmed and self.is_on is False:
+            # E.g. a device that powers up "on" after an outage.
+            target = False
+        else:
+            # Never turn a member on just because it came back.
+            target = None
+        if target is None or value == target:
+            self._refresh()
             return
         # Re-align only this member: keep the sequence in progress, the
         # last source and the step delay untouched.
-        self._command(entity_id, self.is_on, self._queue_context or Context())
+        self._command(entity_id, target, self._queue_context or Context())
         self._notify()
 
     @callback
@@ -386,6 +426,8 @@ class LinkGroup:
         new = self._computed_state()
         if new is not None and new != self.is_on:
             self.is_on = new
+        if all(_on_off(self.hass.states.get(eid)) == new for eid in self.members):
+            self._confirmed = new is not None
         self._notify()
 
     @callback
@@ -400,6 +442,7 @@ class LinkGroup:
         """
         self._cancel_sequence()
         self.is_on = target
+        self._confirmed = True
         self.last_source = source
 
         order = list(self.members)
@@ -432,8 +475,7 @@ class LinkGroup:
             return
         while self._queue:
             entity_id = self._queue.pop(0)
-            current = _on_off(self.hass.states.get(entity_id))
-            if current is None or current == target:
+            if not self._needs_command(entity_id, target):
                 continue
             self._command(entity_id, target, context)
             if self.step_delay > 0 and self._has_pending_work(target):
@@ -447,10 +489,23 @@ class LinkGroup:
 
     def _has_pending_work(self, target: bool) -> bool:
         """Return True if a queued member still needs a command."""
-        return any(
-            (v := _on_off(self.hass.states.get(eid))) is not None and v != target
-            for eid in self._queue
-        )
+        return any(self._needs_command(eid, target) for eid in self._queue)
+
+    def _needs_command(self, entity_id: str, target: bool) -> bool:
+        """Return True if the member is, or is about to be, out of sync.
+
+        A slow member may still report the old state after being commanded: if
+        the opposite command is on its way, matching `target` now means nothing.
+        """
+        current = _on_off(self.hass.states.get(entity_id))
+        if current is None:
+            return False
+        if current != target:
+            return True
+        if (in_flight := self._in_flight.get(entity_id)) is None:
+            return False
+        value, expires = in_flight
+        return value != target and time.monotonic() < expires
 
     @callback
     def _step_fired(self, _now: Any) -> None:
@@ -473,6 +528,7 @@ class LinkGroup:
         # Refreshed per command so long sequences keep recognising echoes.
         self._own_contexts[context.id] = now + OWN_CONTEXT_TTL
         self._expected[entity_id] = (target, now + ECHO_WINDOW)
+        self._in_flight[entity_id] = (target, now + IN_FLIGHT_TTL)
         service = SERVICE_TURN_ON if target else SERVICE_TURN_OFF
         self.hass.async_create_task(
             self._async_call(entity_id, service, context), eager_start=True

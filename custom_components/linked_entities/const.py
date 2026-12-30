@@ -28,3 +28,6 @@ OWN_CONTEXT_TTL: Final = 10.0
 # Seconds after commanding a member during which a contradicting report from
 # that member is treated as a transitional echo (slow / bouncy devices).
 ECHO_WINDOW: Final = 2.0
+# Seconds a command is considered on its way until the member reports it (cloud
+# devices can take a few seconds). Meanwhile its reported state is not trusted.
+IN_FLIGHT_TTL: Final = 10.0

@@ -64,10 +64,11 @@ Each link shows up as a new device with:
 Yes. If Home Assistant sees it as something that turns on and off, you can link it. You can mix brands and types (Wi-Fi, Zigbee, etc.).
 
 **What if a switch goes offline?**
-The others keep working normally. When it comes back, it sets itself to the right state.
+The others keep working normally. When it comes back, it follows the main switch. Without a main switch, it turns off if the others are off, but it never turns on by itself.
 
 **What about a power cut or a Home Assistant restart?**
 When everything is back, all switches line up with the main switch.
+If you didn't choose a main switch and they disagree, they stay as they are until someone uses one: nothing turns on by itself.
 
 **Can they turn on one after another?**
 Yes. In the link settings, set a **delay between entities** (it's 0 by default: all at once).

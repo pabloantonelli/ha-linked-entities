@@ -4,11 +4,21 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE
-from homeassistant.core import HomeAssistant
+import pytest
+
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STARTED,
+    STATE_OFF,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+)
+from homeassistant.core import CoreState, HomeAssistant
 import homeassistant.util.dt as dt_util
 
-from pytest_homeassistant_custom_component.common import async_fire_time_changed
+from pytest_homeassistant_custom_component.common import (
+    async_fire_time_changed,
+    async_mock_service,
+)
 
 
 async def _call(hass: HomeAssistant, domain: str, service: str, entity_id: str) -> None:
@@ -62,12 +72,13 @@ async def test_unavailable_not_propagated_and_resync(
     await hass.async_block_till_done()
     assert _state(hass, "input_boolean.a") == STATE_ON
 
-    # B comes back "off" (e.g. device rebooted): the link pushes it back on.
+    # B comes back "off" (e.g. device rebooted): nobody asked for it to be on
+    # now, so it must stay off.
     hass.states.async_set("input_boolean.b", STATE_OFF)
     await hass.async_block_till_done()
     assert _state(hass, "input_boolean.a") == STATE_ON
-    # state was faked with async_set, so re-read what the service set
-    assert _state(hass, "input_boolean.b") == STATE_ON
+    assert _state(hass, "input_boolean.b") == STATE_OFF
+    assert hass.states.get("switch.test_link").state == STATE_ON
 
 
 async def test_primary_wins_on_return(hass: HomeAssistant, booleans, make_entry) -> None:
@@ -309,3 +320,165 @@ async def test_group_unavailable_when_all_members_unavailable(
     hass.states.async_set("input_boolean.b", STATE_OFF)
     await hass.async_block_till_done()
     assert hass.states.get("switch.test_link").state == STATE_OFF
+
+
+# ---------------------------------------------------------------------- #
+# Nothing turns on by itself: startup and reconnections
+# ---------------------------------------------------------------------- #
+SW = ("switch.a", "switch.b")
+
+
+def _cloud_switches(hass: HomeAssistant) -> list[tuple[str, str]]:
+    """Fake slow switches: commands are recorded, states never follow alone."""
+    calls: list[tuple[str, str]] = []
+
+    def _record(event):
+        data = event.data
+        if data["domain"] == "switch" and data["service_data"]["entity_id"] in SW:
+            calls.append((data["service"], data["service_data"]["entity_id"]))
+
+    hass.bus.async_listen("call_service", _record)
+    return calls
+
+
+@pytest.fixture
+async def restarted(hass: HomeAssistant, make_entry):
+    """Set up a link while Home Assistant starts and its members load."""
+
+    async def _run(states: dict[str, str], debounce_ms: int = 0, primary=None):
+        calls = _cloud_switches(hass)
+        hass.set_state(CoreState.starting)
+        for entity_id in SW:
+            hass.states.async_set(entity_id, STATE_UNAVAILABLE)
+        await make_entry(members=SW, debounce_ms=debounce_ms, primary=primary)
+        async_mock_service(hass, "switch", "turn_on")
+        async_mock_service(hass, "switch", "turn_off")
+        for entity_id, state in states.items():
+            hass.states.async_set(entity_id, state)
+            if not debounce_ms:
+                await hass.async_block_till_done()
+        await _advance(hass, 1)
+        hass.set_state(CoreState.running)
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+        await hass.async_block_till_done()
+        await _advance(hass, 3)
+        return calls
+
+    return _run
+
+
+@pytest.mark.parametrize("debounce_ms", [0, 300])
+@pytest.mark.parametrize(
+    "states",
+    [
+        {"switch.b": STATE_OFF, "switch.a": STATE_ON},
+        {"switch.a": STATE_ON, "switch.b": STATE_OFF},
+    ],
+)
+async def test_restart_mismatch_commands_nothing(
+    hass: HomeAssistant, restarted, states, debounce_ms
+) -> None:
+    """Members that disagree after a restart are left exactly as they are."""
+    assert await restarted(states, debounce_ms) == []
+    assert hass.states.get("switch.test_link").state == STATE_ON
+
+
+async def test_restart_primary_off_turns_the_rest_off(
+    hass: HomeAssistant, restarted
+) -> None:
+    calls = await restarted(
+        {"switch.b": STATE_ON, "switch.a": STATE_OFF}, primary="switch.a"
+    )
+    assert set(calls) == {("turn_off", "switch.b")}
+
+
+async def test_restart_primary_on_still_wins(hass: HomeAssistant, restarted) -> None:
+    calls = await restarted(
+        {"switch.b": STATE_OFF, "switch.a": STATE_ON}, primary="switch.a"
+    )
+    assert set(calls) == {("turn_on", "switch.b")}
+
+
+async def test_restart_primary_missing_commands_nothing(
+    hass: HomeAssistant, restarted
+) -> None:
+    """While the primary is unavailable there is no truth to align to."""
+    assert await restarted({"switch.b": STATE_ON}, primary="switch.a") == []
+
+
+async def test_reload_mismatch_commands_nothing(
+    hass: HomeAssistant, booleans, make_entry
+) -> None:
+    await _call(hass, "input_boolean", "turn_on", "input_boolean.a")
+    await make_entry()
+    assert _state(hass, "input_boolean.a") == STATE_ON
+    assert _state(hass, "input_boolean.b") == STATE_OFF
+    # The next real change aligns them again.
+    await _call(hass, "input_boolean", "turn_off", "input_boolean.a")
+    await _call(hass, "input_boolean", "turn_on", "input_boolean.b")
+    assert _state(hass, "input_boolean.a") == STATE_ON
+
+
+async def test_member_returning_on_is_turned_off(
+    hass: HomeAssistant, booleans, make_entry
+) -> None:
+    """A device that powers up "on" after an outage follows the "off" link."""
+    await make_entry()
+    hass.states.async_set("input_boolean.b", STATE_UNAVAILABLE)
+    await hass.async_block_till_done()
+    hass.states.async_set("input_boolean.b", STATE_ON)
+    await hass.async_block_till_done()
+    assert _state(hass, "input_boolean.a") == STATE_OFF
+    assert _state(hass, "input_boolean.b") == STATE_OFF
+
+
+# ---------------------------------------------------------------------- #
+# Slow devices: a quick on/off must not lose the "off"
+# ---------------------------------------------------------------------- #
+@pytest.mark.parametrize("debounce_ms", [0, 300])
+async def test_quick_toggle_with_slow_member(
+    hass: HomeAssistant, make_entry, debounce_ms
+) -> None:
+    """A goes on→off before B reports the "on" it was asked for."""
+    for entity_id in SW:
+        hass.states.async_set(entity_id, STATE_OFF)
+    await make_entry(members=SW, debounce_ms=debounce_ms)
+    on = async_mock_service(hass, "switch", "turn_on")
+    off = async_mock_service(hass, "switch", "turn_off")
+
+    hass.states.async_set("switch.a", STATE_ON)
+    await hass.async_block_till_done()
+    await _advance(hass, 0.4)
+    assert [c.data["entity_id"] for c in on] == ["switch.b"]
+
+    hass.states.async_set("switch.a", STATE_OFF)  # B still reports "off"
+    await hass.async_block_till_done()
+    await _advance(hass, 0.8)
+    assert [c.data["entity_id"] for c in off] == ["switch.b"]
+
+    # Both late reports arrive: nothing else is commanded.
+    hass.states.async_set("switch.b", STATE_ON, context=on[0].context)
+    hass.states.async_set("switch.b", STATE_OFF, context=off[0].context)
+    await hass.async_block_till_done()
+    await _advance(hass, 4)
+    assert len(on) == len(off) == 1
+    assert hass.states.get("switch.test_link").state == STATE_OFF
+
+
+async def test_no_repeated_command_once_reported(
+    hass: HomeAssistant, make_entry
+) -> None:
+    """After B confirms, turning B off by hand does not command B again."""
+    for entity_id in SW:
+        hass.states.async_set(entity_id, STATE_OFF)
+    await make_entry(members=SW)
+    on = async_mock_service(hass, "switch", "turn_on")
+    off = async_mock_service(hass, "switch", "turn_off")
+    hass.states.async_set("switch.a", STATE_ON)
+    await hass.async_block_till_done()
+    hass.states.async_set("switch.b", STATE_ON, context=on[0].context)
+    await hass.async_block_till_done()
+    hass.states.async_set("switch.b", STATE_OFF)
+    await hass.async_block_till_done()
+    await _advance(hass, 3)
+    assert [c.data["entity_id"] for c in off] == ["switch.a"]
